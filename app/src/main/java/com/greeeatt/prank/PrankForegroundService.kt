@@ -75,55 +75,98 @@ class PrankForegroundService : Service() {
             publishState("Подключение к ADB. При первом подключении подтвердите RSA на телевизоре…", false)
             val opened = connectionManager.connect(endpoint, 90_000L)
             adbConnection = opened.connection
+            val connection = opened.connection
 
-            publishState("Проверка установленного TV Viewer…", false)
+            publishState("Проверка TV Viewer и его состояния в Android…", false)
             val packagePath = connectionManager.executeShell(
-                opened.connection,
+                connection,
                 "pm path $VIEWER_PACKAGE"
             ).trim()
             if (!packagePath.lineSequence().any { it.startsWith("package:") }) {
                 throw IllegalStateException(
-                    "TV Viewer не установлен. Установите tvviewer-release.apk на телевизор через USB и файловый менеджер."
+                    "Пакет TV Viewer не найден. Установите новый tvviewer-release.apk на телевизор через USB."
                 )
             }
 
-            publishState("Запуск нативного экрана TV Viewer…", false)
-            val output = connectionManager.executeShell(
-                opened.connection,
-                "am start -W -n $VIEWER_PACKAGE/.ViewerActivity --ez reset_progress true"
+            // ADB TV can disable installed packages. Re-enable only our own TV Viewer package.
+            val userId = connectionManager.executeShell(connection, "am get-current-user")
+                .trim().toIntOrNull() ?: 0
+            val disabledPackages = connectionManager.executeShell(
+                connection,
+                "pm list packages -d --user $userId"
             )
-            val lower = output.lowercase()
+            if (disabledPackages.lineSequence().any {
+                    it.trim() == "package:$VIEWER_PACKAGE"
+                }
+            ) {
+                publishState("TV Viewer отключён в настройках пакетов. Включаю только TV Viewer…", false)
+                val enableOutput = connectionManager.executeShell(
+                    connection,
+                    "pm enable --user $userId $VIEWER_PACKAGE"
+                )
+                val disabledAfter = connectionManager.executeShell(
+                    connection,
+                    "pm list packages -d --user $userId"
+                )
+                if (disabledAfter.lineSequence().any {
+                        it.trim() == "package:$VIEWER_PACKAGE"
+                    }
+                ) {
+                    throw IllegalStateException(
+                        "Android TV TV Viewer отключён и не разрешил включить его. Ответ: " +
+                            enableOutput.trim().take(500)
+                    )
+                }
+            }
+
+            publishState("Запуск как обработчика стандартной веб-ссылки Android…", false)
+            val browserStyleUri = "https://tvviewer.invalid/session"
+            val command = "am start -W " +
+                "-a android.intent.action.VIEW " +
+                "-c android.intent.category.BROWSABLE " +
+                "-d " + AdbConnectionManager.shellQuote(browserStyleUri) +
+                " -p $VIEWER_PACKAGE --ez reset_progress true"
+            val launchOutput = connectionManager.executeShell(connection, command)
+            val lower = launchOutput.lowercase()
             if (lower.contains("error:") ||
                 lower.contains("exception") ||
                 lower.contains("unable to resolve") ||
-                lower.contains("does not exist")
+                lower.contains("does not exist") ||
+                lower.contains("no activity found")
             ) {
                 throw IllegalStateException(
-                    "Android TV отклонил запуск TV Viewer: " + output.trim().take(500)
+                    "Android TV не принял ACTION_VIEW для TV Viewer. Ответ: " +
+                        launchOutput.trim().take(700) + collectDiagnostics(connection)
                 )
             }
 
-            // Do not trust only the am start result: some TV builds close the
-            // Activity immediately. Confirm that its process remains alive.
-            Thread.sleep(1200L)
+            // Verify that the activity really reached foreground, not just that
+            // ActivityManager accepted the start request.
+            var foreground: Boolean? = null
+            var attempt = 0
+            while (attempt < 5 && foreground != true) {
+                Thread.sleep(450L)
+                foreground = isViewerForeground(connection)
+                attempt++
+            }
+
             val pid = connectionManager.executeShell(
-                opened.connection,
+                connection,
                 "pidof $VIEWER_PACKAGE"
             ).trim()
-            val processAlive = pid.isNotBlank() ||
-                    connectionManager.executeShell(opened.connection, "ps -A")
-                        .contains(VIEWER_PACKAGE)
-            if (!processAlive) {
-                val crashLog = runCatching {
-                    connectionManager.executeShell(
-                        opened.connection,
-                        "logcat -d -t 80 -s AndroidRuntime:E ActivityTaskManager:E"
-                    ).trim().takeLast(1600)
-                }.getOrDefault("")
+            val processList = if (pid.isBlank()) {
+                connectionManager.executeShell(connection, "ps -A")
+            } else {
+                ""
+            }
+            val processAlive = pid.isNotBlank() || processList.contains(VIEWER_PACKAGE)
+
+            if (!processAlive || foreground == false) {
                 throw IllegalStateException(
-                    "Activity TV Viewer завершилась сразу после запуска. " +
-                        "Проверьте, что установлен именно новый tvviewer-release.apk." +
-                        if (crashLog.isNotBlank()) "\nЖурнал Android: $crashLog" else ""
+                    "Android принял запуск, но TV Viewer не остался на переднем плане. " +
+                        "Процесс запущен: $processAlive; PID: " +
+                        (if (pid.isBlank()) "не определён" else pid) +
+                        collectDiagnostics(connection)
                 )
             }
 
@@ -132,13 +175,64 @@ class PrankForegroundService : Service() {
             starting = false
             running = true
             endpointStore.saveSessionState(true, "Пранк активен")
-            publishState("Пранк активен", true)
-            updateNotification("Нативный TV Viewer запущен на " + endpoint.name)
+            publishState("Пранк активен — TV Viewer открыт через ACTION_VIEW", true)
+            updateNotification("TV Viewer запущен на " + endpoint.name)
             startForegroundMonitor()
         } catch (error: Exception) {
             starting = false
             val reason = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
             endSession("Ошибка: $reason", returnToViewer = false)
+        }
+    }
+
+    private fun collectDiagnostics(connection: AdbConnection): String {
+        val packageState = runCatching {
+            connectionManager.executeShell(connection, "dumpsys package $VIEWER_PACKAGE")
+                .lineSequence()
+                .filter {
+                    it.contains("enabled=") || it.contains("suspended=") ||
+                        it.contains("hidden=") || it.contains("stopped=") ||
+                        it.contains("installed=")
+                }
+                .take(8)
+                .joinToString("\n")
+                .take(700)
+        }.getOrDefault("")
+
+        val focusedActivity = runCatching {
+            connectionManager.executeShell(connection, "dumpsys activity activities")
+                .lineSequence()
+                .filter {
+                    it.contains("topResumedActivity") ||
+                        it.contains("mResumedActivity") ||
+                        it.contains("ResumedActivity")
+                }
+                .take(5)
+                .joinToString("\n")
+                .take(700)
+        }.getOrDefault("")
+
+        val focusedWindow = runCatching {
+            connectionManager.executeShell(connection, "dumpsys window windows")
+                .lineSequence()
+                .filter { it.contains("mCurrentFocus") || it.contains("mFocusedApp") }
+                .take(3)
+                .joinToString("\n")
+                .take(400)
+        }.getOrDefault("")
+
+        val crashLog = runCatching {
+            connectionManager.executeShell(
+                connection,
+                "logcat -d -t 100 -s AndroidRuntime:E ActivityTaskManager:E"
+            ).trim().takeLast(1200)
+        }.getOrDefault("")
+
+        return buildString {
+            if (packageState.isNotBlank()) append("\nСостояние пакета:\n").append(packageState)
+            if (focusedActivity.isNotBlank()) append("\nАктивность на переднем плане:\n").append(focusedActivity)
+            if (focusedWindow.isNotBlank()) append("\nФокус окна:\n").append(focusedWindow)
+            if (crashLog.isNotBlank()) append("\nЖурнал Android:\n").append(crashLog)
         }
     }
 
@@ -152,13 +246,10 @@ class PrankForegroundService : Service() {
                     "pidof $VIEWER_PACKAGE"
                 ).trim()
                 val processAlive = pid.isNotBlank() ||
-                        connectionManager.executeShell(connection, "ps -A")
-                            .contains(VIEWER_PACKAGE)
+                    connectionManager.executeShell(connection, "ps -A").contains(VIEWER_PACKAGE)
                 if (!processAlive) {
                     worker.execute {
-                        if (running) {
-                            endSession("Процесс TV Viewer завершился", returnToViewer = false)
-                        }
+                        if (running) endSession("Процесс TV Viewer завершился", returnToViewer = false)
                     }
                     return@scheduleAtFixedRate
                 }
@@ -186,24 +277,22 @@ class PrankForegroundService : Service() {
         }, 15, 15, TimeUnit.SECONDS)
     }
 
-    /**
-     * Returns null if this Android TV build does not expose a recognized focus
-     * marker. In that case the caller relies on the process check instead.
-     */
     private fun isViewerForeground(connection: AdbConnection): Boolean? {
         val activityDump = connectionManager.executeShell(connection, "dumpsys activity activities")
         val activityLine = activityDump.lineSequence().firstOrNull {
             it.contains("topResumedActivity") ||
-                    it.contains("mResumedActivity") ||
-                    it.contains("ResumedActivity")
+                it.contains("mResumedActivity") ||
+                it.contains("ResumedActivity")
         }
-        if (activityLine != null) return activityLine.contains(VIEWER_PACKAGE)
+        if (activityLine?.contains(VIEWER_PACKAGE) == true) return true
 
         val windowDump = connectionManager.executeShell(connection, "dumpsys window windows")
         val focusLine = windowDump.lineSequence().firstOrNull {
             it.contains("mCurrentFocus") || it.contains("mFocusedApp")
         }
-        return focusLine?.contains(VIEWER_PACKAGE)
+        if (focusLine?.contains(VIEWER_PACKAGE) == true) return true
+
+        return if (activityLine != null || focusLine != null) false else null
     }
 
     private fun endSession(message: String, returnToViewer: Boolean) {

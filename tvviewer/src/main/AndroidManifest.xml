@@ -11,6 +11,14 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTop"
-            android:label="TV Viewer" />
+            android:label="TV Viewer">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" android:host="tvviewer.invalid" />
+                <data android:scheme="https" android:host="tvviewer.invalid" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

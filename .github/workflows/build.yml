@@ -30,34 +30,35 @@ jobs:
           gradle-version: "8.9"
       - name: Install Android 35 platform and build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-      - name: Compile phone app and native TV Viewer
+      - name: Compile phone app and TV Viewer
         run: gradle --no-daemon clean :tvviewer:assembleRelease assembleDebug
       - name: Upload APK files
         uses: actions/upload-artifact@v4
         with:
-          name: android-apks-v1.0.1
+          name: android-apks-v1.0.2
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             tvviewer/build/outputs/apk/release/tvviewer-release.apk
           if-no-files-found: error
           retention-days: 30
-      - name: Publish version 1.0.1 release
+      - name: Publish version 1.0.2 release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: Android TV Update Remote 1.0.1
+          tag_name: v1.0.2
+          name: Android TV Update Remote 1.0.2
           target_commitish: main
           draft: false
           prerelease: false
           generate_release_notes: false
           overwrite_files: true
           body: |
-            Android TV Update Remote 1.0.1.
-            TV Viewer рисует экран нативно через Android Canvas.
-            WebView, браузер, HTML-движок, сетевой доступ и дополнительные ТВ-службы не требуются.
-            Контроллер собран Gradle assembleDebug; TV Viewer собран Gradle assembleRelease.
-            TV Viewer запускается только по явной ADB-команде, без TV launcher icon.
+            Android TV Update Remote 1.0.2.
+            TV Viewer принимает стандартный Android ACTION_VIEW / BROWSABLE для локального зарезервированного URL.
+            Контроллер направляет Intent именно пакету TV Viewer, не запуская системный браузер.
+            Контроллер проверяет enabled state и при необходимости включает только сам TV Viewer.
+            После запуска проверяются PID и foreground Activity; при ошибке собираются package/activity/window/crash diagnostics.
+            Сам экран остаётся нативным Android Canvas и не зависит от WebView.
             Функциональную проверку на физическом телевизоре выполняет пользователь.
           files: |
             app/build/outputs/apk/debug/app-debug.apk
