@@ -29,49 +29,80 @@ public final class ViewerActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        prepareWindow();
+
+        // Configure only window flags here. Do not request WindowInsetsController
+        // until after content has been attached to the window.
+        prepareWindowBasics();
+
         preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
         long startedAt = getIntent().getBooleanExtra("reset_progress", false)
                 ? System.currentTimeMillis()
                 : preferences.getLong(KEY_STARTED_AT, 0L);
         if (startedAt <= 0L) startedAt = System.currentTimeMillis();
         preferences.edit().putLong(KEY_STARTED_AT, startedAt).apply();
+
         setContentView(new UpdateScreen(this, startedAt));
+
+        // DecorView is attached during the first traversal. Apply immersive mode
+        // asynchronously after attachment; some TV firmware returns null or
+        // throws from Window.getInsetsController() before that point.
+        getWindow().getDecorView().post(this::applyImmersiveMode);
     }
 
-    private void prepareWindow() {
+    private void prepareWindowBasics() {
         getWindow().setBackgroundDrawableResource(android.R.color.black);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(Color.rgb(13, 17, 23));
         getWindow().setNavigationBarColor(Color.rgb(13, 17, 23));
-        applyImmersiveMode();
     }
 
     private void applyImmersiveMode() {
+        final View decor = getWindow().getDecorView();
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowInsetsController controller = getWindow().getInsetsController();
-            if (controller != null) {
-                controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-                controller.setSystemBarsBehavior(
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                );
+            try {
+                // View.getWindowInsetsController() explicitly returns null when
+                // the view is not yet attached. The legacy flags below are a
+                // safe fallback for custom or incomplete TV window implementations.
+                WindowInsetsController controller = decor.getWindowInsetsController();
+                if (controller != null) {
+                    controller.hide(
+                            WindowInsets.Type.statusBars() |
+                            WindowInsets.Type.navigationBars()
+                    );
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    );
+                    return;
+                }
+            } catch (RuntimeException ignored) {
+                // Continue with the compatibility path. Never crash the Activity
+                // just because a TV firmware has a partial WindowInsets implementation.
             }
-        } else {
-            getWindow().getDecorView().setSystemUiVisibility(
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
-                    View.SYSTEM_UI_FLAG_FULLSCREEN |
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            );
         }
+
+        decor.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        );
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) applyImmersiveMode();
+        if (hasFocus) {
+            getWindow().getDecorView().post(this::applyImmersiveMode);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        getWindow().getDecorView().post(this::applyImmersiveMode);
     }
 
     @Override

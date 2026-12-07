@@ -1,4 +1,4 @@
-name: Android build
+name: TV Viewer hotfix build
 
 on:
   push:
@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 jobs:
-  assemble-debug:
-    name: Android APKs
+  build:
+    name: Build TV Viewer 1.0.3
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -30,36 +30,30 @@ jobs:
           gradle-version: "8.9"
       - name: Install Android 35 platform and build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-      - name: Compile phone app and TV Viewer
-        run: gradle --no-daemon clean :tvviewer:assembleRelease assembleDebug
-      - name: Upload APK files
+      - name: Compile TV Viewer
+        run: gradle --no-daemon clean :tvviewer:assembleRelease
+      - name: Upload TV Viewer APK
         uses: actions/upload-artifact@v4
         with:
-          name: android-apks-v1.0.2
-          path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            tvviewer/build/outputs/apk/release/tvviewer-release.apk
+          name: tvviewer-1.0.3
+          path: tvviewer/build/outputs/apk/release/tvviewer-release.apk
           if-no-files-found: error
           retention-days: 30
-      - name: Publish version 1.0.2 release
+      - name: Publish TV Viewer 1.0.3
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.2
-          name: Android TV Update Remote 1.0.2
+          tag_name: v1.0.3
+          name: TV Viewer 1.0.3
           target_commitish: main
           draft: false
           prerelease: false
           generate_release_notes: false
           overwrite_files: true
           body: |
-            Android TV Update Remote 1.0.2.
-            TV Viewer принимает стандартный Android ACTION_VIEW / BROWSABLE для локального зарезервированного URL.
-            Контроллер направляет Intent именно пакету TV Viewer, не запуская системный браузер.
-            Контроллер проверяет enabled state и при необходимости включает только сам TV Viewer.
-            После запуска проверяются PID и foreground Activity; при ошибке собираются package/activity/window/crash diagnostics.
-            Сам экран остаётся нативным Android Canvas и не зависит от WebView.
-            Функциональную проверку на физическом телевизоре выполняет пользователь.
-          files: |
-            app/build/outputs/apk/debug/app-debug.apk
-            tvviewer/build/outputs/apk/release/tvviewer-release.apk
+            Исправление немедленного падения TV Viewer.
+            WindowInsetsController теперь запрашивается только после setContentView и прикрепления DecorView.
+            При null/ошибке используется безопасный совместимый путь через system UI flags.
+            Изменения не затрагивают другие приложения или глобальные системные настройки ТВ.
+            Сборка проверена Gradle :tvviewer:assembleRelease.
+          files: tvviewer/build/outputs/apk/release/tvviewer-release.apk

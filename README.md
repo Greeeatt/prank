@@ -1,36 +1,31 @@
-# Android TV Update Remote 1.0.2 + TV Viewer 1.0.2
+# TV Viewer 1.0.3 hotfix
 
-Содержит два APK: контроллер смартфона и автономный TV Viewer.
+## Исправление ошибки на Android TV
 
-## Новый механизм запуска (1.0.2)
+На скриншоте пользователя зафиксирован crash в цепочке:
 
-TV Viewer объявляет стандартный intent-filter для Android web-view ссылок: ACTION_VIEW + DEFAULT + BROWSABLE и зарезервированный host tvviewer.invalid. Контроллер отправляет стандартный web-style Intent с HTTP/HTTPS URI и целевым пакетом TV Viewer. Это запускает собственную нативную Activity, не запуская Chrome или другой браузер и не подменяя системный пакет браузера.
+- PhoneWindow.getInsetsController()
+- ViewerActivity.onCreate()
 
-TV Viewer продолжает рисовать экран напрямую средствами Android Canvas. WebView, браузер, HTML engine и сетевые разрешения не требуются.
+Причина: запрос WindowInsetsController выполнялся в prepareWindow() до setContentView(). На части прошивок Android TV Window/DecorView в этот момент ещё не подготовлены, поэтому внутренний вызов падал с NullPointerException.
 
-Если пользователь отключил именно TV Viewer через ADB TV, контроллер определяет это через pm list packages -d и включает только собственный пакет TV Viewer. Остальные настройки и пакеты телевизора не меняются.
+Исправление:
+- базовые параметры окна устанавливаются отдельно;
+- Canvas View сначала передаётся в setContentView();
+- immersive mode включается через decorView.post() после прикрепления;
+- onResume и onWindowFocusChanged повторяют безопасный вызов;
+- используется View.getWindowInsetsController(), который может вернуть null до прикрепления View;
+- если controller недоступен или прошивка выбрасывает RuntimeException, применяется совместимый systemUiVisibility fallback;
+- исключение полноэкранного режима больше не может завершить Activity.
 
-После ACTION_VIEW контроллер ждёт foreground Activity и проверяет, что процесс TV Viewer жив. Если запуск отклонён или Activity не вышла на передний план, статус содержит диагностику package state, текущего Activity/window focus и подходящие записи AndroidRuntime/ActivityTaskManager из logcat. В таком случае состояние «активен» не выставляется.
+Официальная документация Android указывает, что View.getWindowInsetsController() возвращает null, если View не прикреплён к окну: https://developer.android.com/reference/android/view/View#getWindowInsetsController()
 
-## TV Viewer
+## APK
 
-- Android Canvas, без WebView/браузера/интернета.
-- Нет LAUNCHER или LEANBACK_LAUNCHER.
-- Обычный пакет виден в Settings → Apps как TV Viewer.
-- Запуск по ACTION_VIEW/BROWSABLE URI через авторизованный ADB.
-- Прогресс сохраняется в SharedPreferences на ТВ.
-- Back закрывает просмотрщик; Home не блокируется.
-- Полноэкранный режим и удержание экрана включённым.
+Только TV Viewer APK пересобирается и публикуется этим hotfix workflow. Контроллер смартфона 1.0.2 менять не требуется.
 
-## Установка
+Файл: tvviewer/build/outputs/apk/release/tvviewer-release.apk
 
-1. Установите tvviewer-release.apk на ТВ поверх прошлой версии (подпись та же).
-2. Установите app-debug.apk на телефон поверх прошлой версии.
-3. Подключите телефон и ТВ к одной сети, включите классический ADB TCP/IP.
-4. Нажмите FIND SERVER AUTOMATICALLY, подтвердите RSA-авторизацию при запросе.
-5. Нажмите СТАРТ ПРАНКА.
-6. Если запуск не удался, скопируйте полный текст статуса из приложения: он теперь должен включать точную причину отказа или краткий Android diagnostic output.
+Сборка: gradle --no-daemon clean :tvviewer:assembleRelease
 
-## Сборка
-
-Java 17, Gradle 8.9, Android SDK 35. Только Gradle assembleDebug и assembleRelease; функциональные тесты не запускаются.
+Функциональное тестирование на телевизоре не выполнялось.
