@@ -2,59 +2,76 @@ package com.greeeatt.tvviewer;
 
 import android.app.Activity;
 import android.graphics.Color;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.webkit.CookieManager;
+import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
-import java.net.Inet4Address;
-import java.net.InetAddress;
-import java.util.regex.Pattern;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 
-/** Minimal ADB-launched WebView host for one user-controlled local HTML session. */
+/**
+ * Self-contained TV screen host.
+ * The HTML page is packaged in this APK: no phone-side HTTP server,
+ * browser installation, internet access, or runtime dependency.
+ */
 public final class ViewerActivity extends Activity {
-    public static final String EXTRA_URL = "url";
-    private static final Pattern TOKEN_PATH =
-            Pattern.compile("^/[A-Za-z0-9_-]{24,64}/?$");
-
+    private static final String VIRTUAL_ORIGIN = "https://tvviewer.local/";
     private WebView webView;
-    private String allowedOrigin;
+    private FrameLayout root;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().setStatusBarColor(Color.rgb(13, 17, 23));
-        getWindow().setNavigationBarColor(Color.rgb(13, 17, 23));
         getWindow().setBackgroundDrawableResource(android.R.color.black);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applyImmersiveMode();
 
-        String url = getIntent().getStringExtra(EXTRA_URL);
-        Uri uri = url == null ? null : Uri.parse(url);
-        if (!isAllowedSessionUrl(uri)) {
-            showErrorAndFinish("Неверная или недоступная локальная сессия.");
-            return;
-        }
-
-        allowedOrigin = originOf(uri);
-        FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(13, 17, 23));
+        setContentView(root);
+
+        try {
+            createWebView(readBundledPage());
+        } catch (Throwable error) {
+            showDiagnostic("Не удалось открыть встроенную страницу", describe(error));
+        }
+    }
+
+    private String readBundledPage() throws Exception {
+        StringBuilder html = new StringBuilder(16000);
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(getAssets().open("update.html"), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                html.append(line).append('\n');
+            }
+        }
+        if (html.length() < 500) {
+            throw new IllegalStateException("Встроенный файл update.html отсутствует или пуст.");
+        }
+        return html.toString();
+    }
+
+    private void createWebView(String html) {
         webView = new WebView(this);
         webView.setBackgroundColor(Color.rgb(13, 17, 23));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
         webView.setFocusable(true);
-        webView.setFocusableInTouchMode(false);
+        webView.setFocusableInTouchMode(true);
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -65,29 +82,41 @@ public final class ViewerActivity extends Activity {
         settings.setSupportZoom(false);
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
-        settings.setMediaPlaybackRequiresUserGesture(true);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setSafeBrowsingEnabled(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setSupportMultipleWindows(false);
-        CookieManager.getInstance().setAcceptCookie(false);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false);
+        settings.setMediaPlaybackRequiresUserGesture(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            settings.setSafeBrowsingEnabled(true);
+        }
 
-        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage message) {
+                android.util.Log.d("TVViewer", message.message() + " line " + message.lineNumber());
+                return true;
+            }
+        });
         webView.setWebViewClient(new WebViewClient() {
             @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri target = request.getUrl();
-                return !allowedOrigin.equals(originOf(target));
+            public void onPageFinished(WebView view, String url) {
+                applyImmersiveMode();
+                view.requestFocus();
             }
 
             @Override
-            public void onPageFinished(WebView view, String loadedUrl) {
-                if (!allowedOrigin.equals(originOf(Uri.parse(loadedUrl)))) {
-                    finish();
-                    return;
+            public void onReceivedError(WebView view, android.webkit.WebResourceRequest request,
+                                        android.webkit.WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    showDiagnostic("Ошибка WebView", error.getDescription().toString());
                 }
-                applyImmersiveMode();
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                showDiagnostic("Компонент WebView остановился",
+                        "Перезапустите TV Viewer. Причина: процесс отображения завершился.");
+                return true;
             }
         });
 
@@ -95,36 +124,42 @@ public final class ViewerActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
         ));
-        setContentView(root);
-        webView.loadUrl(uri.toString());
+
+        // The HTML is supplied from this APK. The HTTPS base URL gives localStorage
+        // a stable origin; no request is made to tvviewer.local.
+        webView.loadDataWithBaseURL(
+                VIRTUAL_ORIGIN, html, "text/html", "UTF-8", VIRTUAL_ORIGIN
+        );
     }
 
-    private boolean isAllowedSessionUrl(Uri uri) {
-        if (uri == null) return false;
-        if (!"http".equalsIgnoreCase(uri.getScheme())) return false;
-        if (uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null) return false;
-        if (uri.getPort() < 1024 || uri.getPort() > 65535) return false;
-        String path = uri.getPath();
-        if (path == null || !TOKEN_PATH.matcher(path).matches()) return false;
-        String host = uri.getHost();
-        if (host == null || !host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
-        try {
-            InetAddress address = InetAddress.getByName(host);
-            if (!(address instanceof Inet4Address)) return false;
-            byte[] b = address.getAddress();
-            int a = b[0] & 0xff;
-            int second = b[1] & 0xff;
-            return a == 10 ||
-                    (a == 172 && second >= 16 && second <= 31) ||
-                    (a == 192 && second == 168) ||
-                    a == 127;
-        } catch (Exception ignored) {
-            return false;
+    private void showDiagnostic(String title, String detail) {
+        if (root == null) {
+            root = new FrameLayout(this);
+            setContentView(root);
         }
+        if (webView != null) {
+            root.removeView(webView);
+            webView.destroy();
+            webView = null;
+        }
+        root.removeAllViews();
+        TextView message = new TextView(this);
+        message.setText(title + "\n\n" + detail + "\n\nНажмите BACK на пульте для выхода.");
+        message.setTextColor(Color.WHITE);
+        message.setTextSize(20);
+        message.setGravity(android.view.Gravity.CENTER);
+        message.setPadding(48, 32, 48, 32);
+        message.setBackgroundColor(Color.rgb(13, 17, 23));
+        root.addView(message, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        ));
     }
 
-    private String originOf(Uri uri) {
-        return uri.getScheme() + "://" + uri.getHost() + ":" + uri.getPort();
+    private String describe(Throwable error) {
+        String message = error.getMessage();
+        return error.getClass().getSimpleName() +
+                (message == null || message.trim().isEmpty() ? "" : ": " + message);
     }
 
     private void applyImmersiveMode() {
@@ -146,17 +181,6 @@ public final class ViewerActivity extends Activity {
                     View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             );
         }
-    }
-
-    private void showErrorAndFinish(String message) {
-        TextView text = new TextView(this);
-        text.setText(message);
-        text.setTextColor(Color.WHITE);
-        text.setTextSize(20);
-        text.setGravity(android.view.Gravity.CENTER);
-        text.setBackgroundColor(Color.rgb(13, 17, 23));
-        setContentView(text);
-        text.postDelayed(this::finish, 2500);
     }
 
     @Override

@@ -12,10 +12,7 @@ import android.os.IBinder
 import com.greeeatt.prank.adb.AdbConnectionManager
 import com.greeeatt.prank.data.EndpointStore
 import com.greeeatt.prank.model.DeviceEndpoint
-import com.greeeatt.prank.session.HtmlSessionManager
-import com.greeeatt.prank.session.HttpSessionServer
 import com.tananaev.adblib.AdbConnection
-import java.net.Inet4Address
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -27,11 +24,11 @@ class PrankForegroundService : Service() {
     private lateinit var endpointStore: EndpointStore
 
     @Volatile private var adbConnection: AdbConnection? = null
-    @Volatile private var httpServer: HttpSessionServer? = null
     @Volatile private var viewerPackage: String? = null
     @Volatile private var starting = false
     @Volatile private var running = false
     @Volatile private var foregroundStarted = false
+    @Volatile private var missedForegroundChecks = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -43,11 +40,7 @@ class PrankForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                if (!starting && !running && adbConnection == null && httpServer == null) {
-                    stopSelf(startId)
-                } else {
-                    worker.execute { endSession("Сессия остановлена", returnToBrowser = true) }
-                }
+                worker.execute { endSession("Сессия остановлена", returnToViewer = true) }
             }
             ACTION_START -> {
                 if (!foregroundStarted) {
@@ -66,7 +59,9 @@ class PrankForegroundService : Service() {
                     worker.execute { startSession(endpoint) }
                 }
             }
-            else -> stopSelf(startId)
+            else -> {
+                stopSelf(startId)
+            }
         }
         return START_NOT_STICKY
     }
@@ -75,80 +70,87 @@ class PrankForegroundService : Service() {
         try {
             if (!endpoint.isClassicAdb) {
                 throw IllegalStateException(
-                    "Обнаружен ADB TLS. Версия 1.0.0 поддерживает классический ADB TCP/RSA, но не TLS pairing."
+                    "Обнаружен ADB TLS. Эта версия использует классический ADB TCP/RSA; TLS pairing не поддерживается."
                 )
             }
 
             publishState("Подключение к ADB. При первом подключении подтвердите RSA на телевизоре…", false)
             val opened = connectionManager.connect(endpoint, 90_000L)
             adbConnection = opened.connection
-            val localAddress = opened.localAddress as? Inet4Address
-                ?: throw IllegalStateException("Сетевой интерфейс не выдал IPv4-адрес. Подключите телефон и ТВ к IPv4 Wi-Fi.")
 
-            publishState("Подготовка страницы…", false)
-            val html = HtmlSessionManager(this) { }.start(localAddress)
-            httpServer = html.server
-
-            publishState("Проверка TV Viewer…", false)
+            publishState("Проверка установленного автономного TV Viewer…", false)
             val packagePath = connectionManager.executeShell(
                 opened.connection,
-                "pm path com.greeeatt.tvviewer"
+                "pm path $VIEWER_PACKAGE"
             ).trim()
             if (!packagePath.lineSequence().any { it.startsWith("package:") }) {
                 throw IllegalStateException(
-                    "На телевизоре ещё не установлен TV Viewer. Скачайте tvviewer-release.apk из GitHub Release, " +
-                        "перенесите APK на телевизор (USB или файловый менеджер) и установите его. " +
-                        "Значка в TV-лаунчере не будет; пакет виден в системных настройках приложений."
+                    "TV Viewer не установлен. Скачайте tvviewer-release.apk, перенесите его на телевизор через USB " +
+                        "и установите через файловый менеджер. После установки значка в главном меню не будет."
                 )
             }
 
-            publishState("Запуск локальной HTML-страницы в TV Viewer…", false)
-            val command = "am start -W -n com.greeeatt.tvviewer/.ViewerActivity " +
-                "--es url " + AdbConnectionManager.shellQuote(html.url)
-            val output = connectionManager.executeShell(opened.connection, command)
+            publishState("Запуск встроенной страницы TV Viewer…", false)
+            val output = connectionManager.executeShell(
+                opened.connection,
+                "am start -W -n $VIEWER_PACKAGE/.ViewerActivity"
+            )
             val lower = output.lowercase()
             if (lower.contains("error:") ||
                 lower.contains("exception") ||
-                lower.contains("unable to resolve")
+                lower.contains("unable to resolve") ||
+                lower.contains("does not exist")
             ) {
                 throw IllegalStateException(
-                    "Не удалось запустить TV Viewer. Проверьте установку tvviewer-release.apk. " +
-                        output.trim().take(500)
+                    "Android TV не запустил TV Viewer. Ответ ADB: " + output.trim().take(500)
                 )
             }
 
-            viewerPackage = "com.greeeatt.tvviewer"
-            running = true
+            viewerPackage = VIEWER_PACKAGE
+            missedForegroundChecks = 0
             starting = false
+            running = true
             endpointStore.saveSessionState(true, "Пранк активен")
             publishState("Пранк активен", true)
-            updateNotification("Пранк активен на " + endpoint.name)
-            startHeartbeatMonitor()
+            updateNotification("TV Viewer запущен на " + endpoint.name)
+            startForegroundMonitor()
         } catch (error: Exception) {
             starting = false
             val reason = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
-            endSession("Ошибка: $reason", returnToBrowser = false)
+            endSession("Ошибка: $reason", returnToViewer = false)
         }
     }
 
-    private fun startHeartbeatMonitor() {
+    private fun startForegroundMonitor() {
         monitor.scheduleAtFixedRate({
-            val server = httpServer
-            if (running && server != null) {
-                val idle = System.currentTimeMillis() - server.lastHeartbeatAt
-                // Browser page heartbeats every 30 seconds; five minutes without one means
-                // the page was likely closed or the TV/network is no longer reachable.
-                if (idle > 5 * 60 * 1000L) {
-                    worker.execute {
-                        if (running) endSession("Страница закрыта или соединение потеряно", returnToBrowser = false)
+            val connection = adbConnection
+            if (!running || connection == null) return@scheduleAtFixedRate
+            try {
+                val current = queryForegroundPackage(connection)
+                if (current == VIEWER_PACKAGE) {
+                    missedForegroundChecks = 0
+                } else {
+                    missedForegroundChecks++
+                    if (missedForegroundChecks >= 4) {
+                        worker.execute {
+                            if (running) {
+                                endSession("TV Viewer закрыт или пользователь вышел на главный экран", returnToViewer = false)
+                            }
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                worker.execute {
+                    if (running) {
+                        endSession("Потеряно ADB-соединение: " + (error.message ?: "ошибка сети"), returnToViewer = false)
                     }
                 }
             }
-        }, 30, 30, TimeUnit.SECONDS)
+        }, 15, 15, TimeUnit.SECONDS)
     }
 
-    private fun endSession(message: String, returnToBrowser: Boolean) {
-        if (!starting && !running && adbConnection == null && httpServer == null) {
+    private fun endSession(message: String, returnToViewer: Boolean) {
+        if (!starting && !running && adbConnection == null) {
             endpointStore.saveSessionState(false, message)
             publishState(message, false)
             stopForegroundAndSelf()
@@ -158,21 +160,18 @@ class PrankForegroundService : Service() {
         running = false
         starting = false
         val connection = adbConnection
-        val server = httpServer
-        val knownBrowser = viewerPackage
+        val launchedPackage = viewerPackage
 
-        if (returnToBrowser && connection != null && knownBrowser != null && server != null) {
+        // Send Back only if our own Viewer Activity is still on top.
+        // No browser, launcher, system or other app is force-stopped.
+        if (returnToViewer && connection != null && launchedPackage == VIEWER_PACKAGE) {
             runCatching {
-                val current = queryForegroundPackage(connection)
-                if (current == knownBrowser) {
+                if (queryForegroundPackage(connection) == VIEWER_PACKAGE) {
                     connectionManager.executeShell(connection, "input keyevent 4")
                 }
             }
         }
 
-        // Close only this session's local HTTP listener and ADB socket. Never force-stop a TV app.
-        runCatching { server?.close() }
-        httpServer = null
         connectionManager.close(connection)
         adbConnection = null
         viewerPackage = null
@@ -186,17 +185,11 @@ class PrankForegroundService : Service() {
     private fun queryForegroundPackage(connection: AdbConnection): String? {
         val output = connectionManager.executeShell(connection, "dumpsys activity activities")
         val markerLine = output.lineSequence().firstOrNull {
-            it.contains("topResumedActivity") || it.contains("mResumedActivity")
+            it.contains("topResumedActivity") || it.contains("mResumedActivity") ||
+                it.contains("ResumedActivity")
         } ?: return null
         return Regex("([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+")
             .find(markerLine)?.groupValues?.getOrNull(1)
-    }
-
-    private fun extractPackage(output: String): String? {
-        val activityLine = output.lineSequence().firstOrNull { it.trim().startsWith("Activity:") }
-        val text = activityLine ?: output
-        return Regex("(?:Activity:\\s*)?([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+")
-            .find(text)?.groupValues?.getOrNull(1)
     }
 
     private fun publishState(message: String, active: Boolean) {
@@ -216,7 +209,7 @@ class PrankForegroundService : Service() {
                 "Android TV session",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Состояние активного ADB/HTML-подключения"
+                description = "Состояние активного ADB-подключения к телевизору"
             }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
@@ -242,13 +235,14 @@ class PrankForegroundService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(running || starting || foregroundStarted)
             .setOnlyAlertOnce(true)
-            .addAction(android.R.drawable.ic_media_pause, "ОСТАНОВИТЬ ПРАНК", stopIntent)
+            .addAction(android.R.drawable.ic_media_pause, "ОСТАНОВИТЬ", stopIntent)
             .build()
     }
 
     private fun updateNotification(message: String) {
         if (!foregroundStarted) return
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(message))
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(message))
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -277,8 +271,6 @@ class PrankForegroundService : Service() {
     override fun onDestroy() {
         running = false
         starting = false
-        runCatching { httpServer?.close() }
-        httpServer = null
         connectionManager.close(adbConnection)
         adbConnection = null
         monitor.shutdownNow()
@@ -298,6 +290,7 @@ class PrankForegroundService : Service() {
         const val EXTRA_SERVICE = "service"
         const val EXTRA_STATUS = "status"
         const val EXTRA_ACTIVE = "active"
+        private const val VIEWER_PACKAGE = "com.greeeatt.tvviewer"
         private const val CHANNEL_ID = "tv_update_session"
         private const val NOTIFICATION_ID = 47
     }
