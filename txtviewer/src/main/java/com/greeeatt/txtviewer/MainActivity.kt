@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -116,7 +117,7 @@ class MainActivity : Activity() {
             setLineSpacing(dp(3).toFloat(), 1.0f)
             gravity = Gravity.TOP or Gravity.START
         }
-        scrollView.addView(contentView, ScrollView.LayoutParams(-1, -2))
+        scrollView.addView(contentView, FrameLayout.LayoutParams(-1, -2))
         root.addView(scrollView, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val bottom = LinearLayout(this).apply {
