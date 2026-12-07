@@ -15,55 +15,49 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Set up Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools"
-
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-
       - name: Install Android 35 platform and build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Compile phone app and TV viewer
+      - name: Compile phone app and native TV Viewer
         run: gradle --no-daemon clean :tvviewer:assembleRelease assembleDebug
-
       - name: Upload APK files
         uses: actions/upload-artifact@v4
         with:
-          name: android-apks
+          name: android-apks-v1.0.1
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             tvviewer/build/outputs/apk/release/tvviewer-release.apk
           if-no-files-found: error
           retention-days: 30
-
-      - name: Publish version 1.0.0 release
+      - name: Publish version 1.0.1 release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Android TV Update Remote 1.0.0
+          tag_name: v1.0.1
+          name: Android TV Update Remote 1.0.1
           target_commitish: main
           draft: false
           prerelease: false
           generate_release_notes: false
           overwrite_files: true
           body: |
-            Android TV Update Remote 1.0.0 и отдельный минимальный TV Viewer 1.0.0.
+            Android TV Update Remote 1.0.1.
+            TV Viewer рисует экран нативно через Android Canvas.
+            WebView, браузер, HTML-движок, сетевой доступ и дополнительные ТВ-службы не требуются.
             Контроллер собран Gradle assembleDebug; TV Viewer собран Gradle assembleRelease.
             TV Viewer запускается только по явной ADB-команде, без TV launcher icon.
-            Пакет остаётся видимым в системных настройках установленных приложений.
             Функциональную проверку на физическом телевизоре выполняет пользователь.
           files: |
             app/build/outputs/apk/debug/app-debug.apk

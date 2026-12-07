@@ -39,8 +39,8 @@ class PrankForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
-                worker.execute { endSession("Сессия остановлена", returnToViewer = true) }
+            ACTION_STOP -> worker.execute {
+                endSession("Сессия остановлена", returnToViewer = true)
             }
             ACTION_START -> {
                 if (!foregroundStarted) {
@@ -59,9 +59,7 @@ class PrankForegroundService : Service() {
                     worker.execute { startSession(endpoint) }
                 }
             }
-            else -> {
-                stopSelf(startId)
-            }
+            else -> stopSelf(startId)
         }
         return START_NOT_STICKY
     }
@@ -78,22 +76,21 @@ class PrankForegroundService : Service() {
             val opened = connectionManager.connect(endpoint, 90_000L)
             adbConnection = opened.connection
 
-            publishState("Проверка установленного автономного TV Viewer…", false)
+            publishState("Проверка установленного TV Viewer…", false)
             val packagePath = connectionManager.executeShell(
                 opened.connection,
                 "pm path $VIEWER_PACKAGE"
             ).trim()
             if (!packagePath.lineSequence().any { it.startsWith("package:") }) {
                 throw IllegalStateException(
-                    "TV Viewer не установлен. Скачайте tvviewer-release.apk, перенесите его на телевизор через USB " +
-                        "и установите через файловый менеджер. После установки значка в главном меню не будет."
+                    "TV Viewer не установлен. Установите tvviewer-release.apk на телевизор через USB и файловый менеджер."
                 )
             }
 
-            publishState("Запуск встроенной страницы TV Viewer…", false)
+            publishState("Запуск нативного экрана TV Viewer…", false)
             val output = connectionManager.executeShell(
                 opened.connection,
-                "am start -W -n $VIEWER_PACKAGE/.ViewerActivity"
+                "am start -W -n $VIEWER_PACKAGE/.ViewerActivity --ez reset_progress true"
             )
             val lower = output.lowercase()
             if (lower.contains("error:") ||
@@ -102,7 +99,31 @@ class PrankForegroundService : Service() {
                 lower.contains("does not exist")
             ) {
                 throw IllegalStateException(
-                    "Android TV не запустил TV Viewer. Ответ ADB: " + output.trim().take(500)
+                    "Android TV отклонил запуск TV Viewer: " + output.trim().take(500)
+                )
+            }
+
+            // Do not trust only the am start result: some TV builds close the
+            // Activity immediately. Confirm that its process remains alive.
+            Thread.sleep(1200L)
+            val pid = connectionManager.executeShell(
+                opened.connection,
+                "pidof $VIEWER_PACKAGE"
+            ).trim()
+            val processAlive = pid.isNotBlank() ||
+                    connectionManager.executeShell(opened.connection, "ps -A")
+                        .contains(VIEWER_PACKAGE)
+            if (!processAlive) {
+                val crashLog = runCatching {
+                    connectionManager.executeShell(
+                        opened.connection,
+                        "logcat -d -t 80 -s AndroidRuntime:E ActivityTaskManager:E"
+                    ).trim().takeLast(1600)
+                }.getOrDefault("")
+                throw IllegalStateException(
+                    "Activity TV Viewer завершилась сразу после запуска. " +
+                        "Проверьте, что установлен именно новый tvviewer-release.apk." +
+                        if (crashLog.isNotBlank()) "\nЖурнал Android: $crashLog" else ""
                 )
             }
 
@@ -112,7 +133,7 @@ class PrankForegroundService : Service() {
             running = true
             endpointStore.saveSessionState(true, "Пранк активен")
             publishState("Пранк активен", true)
-            updateNotification("TV Viewer запущен на " + endpoint.name)
+            updateNotification("Нативный TV Viewer запущен на " + endpoint.name)
             startForegroundMonitor()
         } catch (error: Exception) {
             starting = false
@@ -126,15 +147,31 @@ class PrankForegroundService : Service() {
             val connection = adbConnection
             if (!running || connection == null) return@scheduleAtFixedRate
             try {
-                val current = queryForegroundPackage(connection)
-                if (current == VIEWER_PACKAGE) {
+                val pid = connectionManager.executeShell(
+                    connection,
+                    "pidof $VIEWER_PACKAGE"
+                ).trim()
+                val processAlive = pid.isNotBlank() ||
+                        connectionManager.executeShell(connection, "ps -A")
+                            .contains(VIEWER_PACKAGE)
+                if (!processAlive) {
+                    worker.execute {
+                        if (running) {
+                            endSession("Процесс TV Viewer завершился", returnToViewer = false)
+                        }
+                    }
+                    return@scheduleAtFixedRate
+                }
+
+                val foreground = isViewerForeground(connection)
+                if (foreground == true || foreground == null) {
                     missedForegroundChecks = 0
                 } else {
                     missedForegroundChecks++
                     if (missedForegroundChecks >= 4) {
                         worker.execute {
                             if (running) {
-                                endSession("TV Viewer закрыт или пользователь вышел на главный экран", returnToViewer = false)
+                                endSession("TV Viewer больше не на переднем плане", returnToViewer = false)
                             }
                         }
                     }
@@ -147,6 +184,26 @@ class PrankForegroundService : Service() {
                 }
             }
         }, 15, 15, TimeUnit.SECONDS)
+    }
+
+    /**
+     * Returns null if this Android TV build does not expose a recognized focus
+     * marker. In that case the caller relies on the process check instead.
+     */
+    private fun isViewerForeground(connection: AdbConnection): Boolean? {
+        val activityDump = connectionManager.executeShell(connection, "dumpsys activity activities")
+        val activityLine = activityDump.lineSequence().firstOrNull {
+            it.contains("topResumedActivity") ||
+                    it.contains("mResumedActivity") ||
+                    it.contains("ResumedActivity")
+        }
+        if (activityLine != null) return activityLine.contains(VIEWER_PACKAGE)
+
+        val windowDump = connectionManager.executeShell(connection, "dumpsys window windows")
+        val focusLine = windowDump.lineSequence().firstOrNull {
+            it.contains("mCurrentFocus") || it.contains("mFocusedApp")
+        }
+        return focusLine?.contains(VIEWER_PACKAGE)
     }
 
     private fun endSession(message: String, returnToViewer: Boolean) {
@@ -162,11 +219,11 @@ class PrankForegroundService : Service() {
         val connection = adbConnection
         val launchedPackage = viewerPackage
 
-        // Send Back only if our own Viewer Activity is still on top.
-        // No browser, launcher, system or other app is force-stopped.
+        // Send Back only if our own native Viewer Activity is still on top.
+        // Never force-stop any package or touch the system launcher.
         if (returnToViewer && connection != null && launchedPackage == VIEWER_PACKAGE) {
             runCatching {
-                if (queryForegroundPackage(connection) == VIEWER_PACKAGE) {
+                if (isViewerForeground(connection) == true) {
                     connectionManager.executeShell(connection, "input keyevent 4")
                 }
             }
@@ -180,16 +237,6 @@ class PrankForegroundService : Service() {
         publishState(message, false)
         updateNotification(message)
         stopForegroundAndSelf()
-    }
-
-    private fun queryForegroundPackage(connection: AdbConnection): String? {
-        val output = connectionManager.executeShell(connection, "dumpsys activity activities")
-        val markerLine = output.lineSequence().firstOrNull {
-            it.contains("topResumedActivity") || it.contains("mResumedActivity") ||
-                it.contains("ResumedActivity")
-        } ?: return null
-        return Regex("([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+")
-            .find(markerLine)?.groupValues?.getOrNull(1)
     }
 
     private fun publishState(message: String, active: Boolean) {
