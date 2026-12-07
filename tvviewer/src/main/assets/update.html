@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0D1117">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
   <title>Android TV System Update</title>
   <style>
     :root {
@@ -182,9 +183,7 @@
 
       update();
       setInterval(update, 1000);
-      const heartbeat = () => fetch("./heartbeat", { method: "GET", cache: "no-store" }).catch(() => {});
-      heartbeat();
-      setInterval(heartbeat, 30000);
+
     })();
   </script>
 </body>
