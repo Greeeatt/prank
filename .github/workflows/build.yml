@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   assemble-debug:
-    name: assembleDebug (Android)
+    name: Android APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,7 +25,6 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          # The obsolete SDK package "tools" has been removed from Google's repository.
           packages: "platform-tools"
 
       - name: Set up Gradle 8.9
@@ -36,14 +35,16 @@ jobs:
       - name: Install Android 35 platform and build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Compile debug APK
-        run: gradle --no-daemon clean assembleDebug
+      - name: Compile phone app and TV viewer
+        run: gradle --no-daemon clean :tvviewer:assembleRelease assembleDebug
 
-      - name: Upload app-debug.apk
+      - name: Upload APK files
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: android-apks
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            tvviewer/build/outputs/apk/release/tvviewer-release.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -59,7 +60,11 @@ jobs:
           generate_release_notes: false
           overwrite_files: true
           body: |
-            Финальная сборка Android TV Update Remote 1.0.0.
-            APK собран GitHub Actions командой assembleDebug.
+            Android TV Update Remote 1.0.0 и отдельный минимальный TV Viewer 1.0.0.
+            Контроллер собран Gradle assembleDebug; TV Viewer собран Gradle assembleRelease.
+            TV Viewer запускается только по явной ADB-команде, без TV launcher icon.
+            Пакет остаётся видимым в системных настройках установленных приложений.
             Функциональную проверку на физическом телевизоре выполняет пользователь.
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: |
+            app/build/outputs/apk/debug/app-debug.apk
+            tvviewer/build/outputs/apk/release/tvviewer-release.apk

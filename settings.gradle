@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "AndroidTVUpdateRemote"
-include(":app")
+include(":app", ":tvviewer")

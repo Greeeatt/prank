@@ -28,7 +28,7 @@ class PrankForegroundService : Service() {
 
     @Volatile private var adbConnection: AdbConnection? = null
     @Volatile private var httpServer: HttpSessionServer? = null
-    @Volatile private var browserPackage: String? = null
+    @Volatile private var viewerPackage: String? = null
     @Volatile private var starting = false
     @Volatile private var running = false
     @Volatile private var foregroundStarted = false
@@ -89,25 +89,35 @@ class PrankForegroundService : Service() {
             val html = HtmlSessionManager(this) { }.start(localAddress)
             httpServer = html.server
 
-            publishState("Запуск страницы в браузере телевизора…", false)
-            val command = "am start -W -f 0x10000000 " +
-                "-a android.intent.action.VIEW " +
-                "-c android.intent.category.BROWSABLE " +
-                "-d " + AdbConnectionManager.shellQuote(html.url)
+            publishState("Проверка TV Viewer…", false)
+            val packagePath = connectionManager.executeShell(
+                opened.connection,
+                "pm path com.greeeatt.tvviewer"
+            ).trim()
+            if (!packagePath.lineSequence().any { it.startsWith("package:") }) {
+                throw IllegalStateException(
+                    "На телевизоре ещё не установлен TV Viewer. Скачайте tvviewer-release.apk из GitHub Release, " +
+                        "перенесите APK на телевизор (USB или файловый менеджер) и установите его. " +
+                        "Значка в TV-лаунчере не будет; пакет виден в системных настройках приложений."
+                )
+            }
+
+            publishState("Запуск локальной HTML-страницы в TV Viewer…", false)
+            val command = "am start -W -n com.greeeatt.tvviewer/.ViewerActivity " +
+                "--es url " + AdbConnectionManager.shellQuote(html.url)
             val output = connectionManager.executeShell(opened.connection, command)
             val lower = output.lowercase()
-            if (lower.contains("unable to resolve") ||
-                lower.contains("no activity found") ||
-                lower.contains("error: activity not started") ||
-                lower.contains("exception")
+            if (lower.contains("error:") ||
+                lower.contains("exception") ||
+                lower.contains("unable to resolve")
             ) {
                 throw IllegalStateException(
-                    "На телевизоре не найден обработчик HTTP-ссылок (браузер или HTML-просмотрщик). " +
+                    "Не удалось запустить TV Viewer. Проверьте установку tvviewer-release.apk. " +
                         output.trim().take(500)
                 )
             }
 
-            browserPackage = extractPackage(output) ?: queryForegroundPackage(opened.connection)
+            viewerPackage = "com.greeeatt.tvviewer"
             running = true
             starting = false
             endpointStore.saveSessionState(true, "Пранк активен")
@@ -149,7 +159,7 @@ class PrankForegroundService : Service() {
         starting = false
         val connection = adbConnection
         val server = httpServer
-        val knownBrowser = browserPackage
+        val knownBrowser = viewerPackage
 
         if (returnToBrowser && connection != null && knownBrowser != null && server != null) {
             runCatching {
@@ -165,7 +175,7 @@ class PrankForegroundService : Service() {
         httpServer = null
         connectionManager.close(connection)
         adbConnection = null
-        browserPackage = null
+        viewerPackage = null
 
         endpointStore.saveSessionState(false, message)
         publishState(message, false)
